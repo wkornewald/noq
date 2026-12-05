@@ -71,7 +71,11 @@ impl Connecting {
             shared: Shared::default(),
         })));
 
-        let driver = ConnectionDriver::new(conn.clone());
+        let pipe = Arc::new(SendPipe::default());
+        runtime.spawn(Box::pin(
+            SendFlusher::new(pipe.clone()).instrument(Span::current()),
+        ));
+        let driver = ConnectionDriver::new(conn.clone(), pipe);
         runtime.spawn(Box::pin(
             async {
                 if let Err(e) = driver.await {
@@ -256,12 +260,13 @@ impl Future for ZeroRttAccepted {
 #[must_use = "connection drivers must be spawned for their connections to function"]
 struct ConnectionDriver {
     conn: ConnectionRef,
-    /// The UDP sender, owned by the driver so it can be used without holding
-    /// the connection state lock. [`State::sender`] hands over a new sender
-    /// after a rebind.
-    sender: Option<Pin<Box<dyn UdpSender>>>,
-    /// Encrypted transmits built under the state lock and not yet accepted by
-    /// the socket, in send order.
+    /// Hands encrypted transmits to the [`SendFlusher`] task, which owns the
+    /// UDP sender. Building (encrypting) and sending run on different tasks,
+    /// so they can use two cores instead of alternating on one.
+    pipe: Arc<SendPipe>,
+    /// Segments the current sender accepts per transmit (GSO).
+    max_segments: NonZeroUsize,
+    /// Transmits built under the state lock, not yet handed to the pipe.
     queue: VecDeque<(proto::Transmit, Vec<u8>)>,
     /// Reusable transmit buffers.
     free: Vec<Vec<u8>>,
@@ -276,38 +281,25 @@ impl std::fmt::Debug for ConnectionDriver {
 }
 
 impl ConnectionDriver {
-    fn new(conn: ConnectionRef) -> Self {
+    fn new(conn: ConnectionRef, pipe: Arc<SendPipe>) -> Self {
         Self {
             conn,
-            sender: None,
+            pipe,
+            max_segments: NonZeroUsize::MIN,
             queue: VecDeque::new(),
             free: Vec::new(),
         }
     }
+}
 
-    /// Hands queued transmits to the socket without the state lock held, so
-    /// the application can queue data and read datagrams meanwhile.
-    ///
-    /// Returns `Pending` when the socket is not writable; the remaining
-    /// transmits stay queued in order.
-    fn flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let Some(sender) = self.sender.as_mut() else {
-            return Poll::Ready(Ok(()));
-        };
-        while let Some((t, buf)) = self.queue.front() {
-            match sender
-                .as_mut()
-                .poll_send(&udp_transmit(t, &buf[..t.size]), cx)
-            {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(())) => {
-                    let (_, buf) = self.queue.pop_front().expect("front exists");
-                    self.free.push(buf);
-                }
-            }
+impl Drop for ConnectionDriver {
+    fn drop(&mut self) {
+        // Let the flusher send what is queued (e.g. CONNECTION_CLOSE), then exit.
+        let mut pipe = self.pipe.lock();
+        pipe.closed = true;
+        if let Some(waker) = pipe.flusher.take() {
+            waker.wake();
         }
-        Poll::Ready(Ok(()))
     }
 }
 
@@ -316,6 +308,18 @@ impl Future for ConnectionDriver {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
+
+        // Room in the pipe? Bounding the queued segments keeps transmits from
+        // being built (and counted as sent by congestion control) long before
+        // the socket accepts them.
+        let room = {
+            let mut pipe = this.pipe.lock();
+            if let Some(e) = pipe.error.take() {
+                return Poll::Ready(Err(e));
+            }
+            this.free.append(&mut pipe.free);
+            pipe.segments < PIPE_SEGMENTS
+        };
 
         // Phase 1, under the state lock: process events, build (encrypt) the
         // next batch of transmits, and run timers.
@@ -330,17 +334,16 @@ impl Future for ConnectionDriver {
                 return Poll::Ready(Ok(()));
             }
             if let Some(sender) = conn.sender.take() {
-                this.sender = Some(sender);
+                this.max_segments = sender.max_transmit_segments();
+                let mut pipe = this.pipe.lock();
+                pipe.sender = Some(sender);
+                if let Some(waker) = pipe.flusher.take() {
+                    waker.wake();
+                }
             }
-            let max_segments = this
-                .sender
-                .as_ref()
-                .map_or(NonZeroUsize::MIN, |s| s.max_transmit_segments());
 
-            // Only build new transmits once the previous batch is out, so
-            // packets leave in the order they were numbered.
-            let mut keep_going = if this.queue.is_empty() {
-                conn.build_transmits(max_segments, &mut this.queue, &mut this.free)
+            let mut keep_going = if room {
+                conn.build_transmits(this.max_segments, &mut this.queue, &mut this.free)
             } else {
                 false
             };
@@ -355,27 +358,201 @@ impl Future for ConnectionDriver {
                 if conn.error.is_none() {
                     unreachable!("drained connections always have an error");
                 }
-                return Poll::Ready(Ok(()));
+                None
+            } else {
+                // Register before releasing the lock so application activity
+                // wakes this task.
+                conn.driver = Some(cx.waker().clone());
+                Some(keep_going)
             }
-            // Register before releasing the lock so application activity
-            // during the unlocked send phase wakes this task.
-            conn.driver = Some(cx.waker().clone());
-            keep_going
+        };
+        let Some(mut keep_going) = keep_going else {
+            // Drop sends what is still queued.
+            this.hand_over(cx);
+            return Poll::Ready(Ok(()));
         };
 
-        // Phase 2, without the lock: hand the batch to the socket.
-        match this.flush(cx) {
-            Poll::Ready(Ok(())) => {
-                if keep_going {
-                    // More to do; let other tasks run first.
-                    cx.waker().wake_by_ref();
-                }
-            }
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-            // The sender registered a wakeup for when the socket is writable.
-            Poll::Pending => {}
+        // Phase 2, without the state lock: hand the batch to the flusher.
+        if !this.hand_over(cx) {
+            // The pipe is full: the flusher wakes us once it drained some.
+            keep_going = false;
+        }
+        if keep_going {
+            // More to do; let other tasks run first.
+            cx.waker().wake_by_ref();
         }
         Poll::Pending
+    }
+}
+
+impl ConnectionDriver {
+    /// Moves built transmits into the pipe and wakes the flusher.
+    ///
+    /// Returns `false` if the pipe is now full; the flusher then wakes the
+    /// driver when it frees room. The flusher also wakes it on a send error.
+    fn hand_over(&mut self, cx: &mut Context<'_>) -> bool {
+        let mut pipe = self.pipe.lock();
+        pipe.driver = Some(cx.waker().clone());
+        if !self.queue.is_empty() {
+            pipe.segments += self.queue.iter().map(|(t, _)| segments(t)).sum::<usize>();
+            pipe.queue.append(&mut self.queue);
+            if let Some(waker) = pipe.flusher.take() {
+                waker.wake();
+            }
+        }
+        pipe.driver_waiting = pipe.segments >= PIPE_SEGMENTS;
+        !pipe.driver_waiting
+    }
+}
+
+/// Segments the driver may queue for the [`SendFlusher`] before it waits.
+///
+/// Two driver batches, so the driver encrypts the next batch while the
+/// flusher sends the current one. A larger pipe only adds packets that
+/// congestion control counts as sent but that still wait for the socket.
+const PIPE_SEGMENTS: usize = 2 * MAX_TRANSMIT_DATAGRAMS;
+
+fn segments(t: &proto::Transmit) -> usize {
+    match t.segment_size {
+        None => 1,
+        Some(s) => t.size.div_ceil(s),
+    }
+}
+
+/// Transmits between the [`ConnectionDriver`] and the [`SendFlusher`].
+#[derive(Default)]
+struct SendPipe {
+    state: std::sync::Mutex<SendPipeState>,
+}
+
+impl SendPipe {
+    fn lock(&self) -> std::sync::MutexGuard<'_, SendPipeState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+#[derive(Default)]
+struct SendPipeState {
+    /// Encrypted transmits in send order.
+    queue: VecDeque<(proto::Transmit, Vec<u8>)>,
+    /// Segments in `queue` and in the flusher's current batch.
+    segments: usize,
+    /// Sent buffers returned to the driver for reuse.
+    free: Vec<Vec<u8>>,
+    /// A new UDP sender (initial or after a rebind) for the flusher.
+    sender: Option<Pin<Box<dyn UdpSender>>>,
+    /// The flusher, waiting for transmits.
+    flusher: Option<Waker>,
+    /// The driver's waker.
+    driver: Option<Waker>,
+    /// The driver waits for room in `queue`.
+    driver_waiting: bool,
+    /// Send error for the driver to report.
+    error: Option<io::Error>,
+    /// The driver has exited; exit once the queue is sent.
+    closed: bool,
+}
+
+/// Sends the transmits the [`ConnectionDriver`] built, in order.
+struct SendFlusher {
+    pipe: Arc<SendPipe>,
+    sender: Option<Pin<Box<dyn UdpSender>>>,
+    batch: VecDeque<(proto::Transmit, Vec<u8>)>,
+    sent: Vec<Vec<u8>>,
+    sent_segments: usize,
+}
+
+impl SendFlusher {
+    fn new(pipe: Arc<SendPipe>) -> Self {
+        Self {
+            pipe,
+            sender: None,
+            batch: VecDeque::new(),
+            sent: Vec::new(),
+            sent_segments: 0,
+        }
+    }
+
+    /// Returns sent buffers and room to the driver, and picks up new work.
+    ///
+    /// Returns `false` if the flusher should exit.
+    fn exchange(&mut self, cx: &mut Context<'_>) -> Option<bool> {
+        let mut pipe = self.pipe.lock();
+        if let Some(sender) = pipe.sender.take() {
+            self.sender = Some(sender);
+        }
+        if self.sent_segments > 0 || !self.sent.is_empty() {
+            pipe.segments -= self.sent_segments;
+            self.sent_segments = 0;
+            pipe.free.append(&mut self.sent);
+            if pipe.driver_waiting && pipe.segments < PIPE_SEGMENTS {
+                pipe.driver_waiting = false;
+                if let Some(waker) = &pipe.driver {
+                    waker.wake_by_ref();
+                }
+            }
+        }
+        if self.batch.is_empty() {
+            std::mem::swap(&mut self.batch, &mut pipe.queue);
+        }
+        if self.batch.is_empty() {
+            if pipe.closed {
+                return Some(false);
+            }
+            pipe.flusher = Some(cx.waker().clone());
+            return None;
+        }
+        Some(true)
+    }
+}
+
+impl Future for SendFlusher {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.get_mut();
+        loop {
+            match this.exchange(cx) {
+                None => return Poll::Pending,
+                Some(false) => return Poll::Ready(()),
+                Some(true) => {}
+            }
+            let Some(sender) = this.sender.as_mut() else {
+                // No sender yet; the driver wakes us when it hands one over.
+                this.pipe.lock().flusher = Some(cx.waker().clone());
+                return Poll::Pending;
+            };
+            while let Some((t, buf)) = this.batch.front() {
+                match sender
+                    .as_mut()
+                    .poll_send(&udp_transmit(t, &buf[..t.size]), cx)
+                {
+                    // The sender registered a wakeup for when it is writable.
+                    Poll::Pending => {
+                        // Still hand back what was sent so far.
+                        let _ = this.exchange(cx);
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(Err(e)) => {
+                        let mut pipe = this.pipe.lock();
+                        pipe.error = Some(e);
+                        if let Some(waker) = &pipe.driver {
+                            waker.wake_by_ref();
+                        }
+                        drop(pipe);
+                        // The driver reports the error and exits; drop the
+                        // rest so it is not retried on a broken socket.
+                        this.batch.clear();
+                        return Poll::Ready(());
+                    }
+                    Poll::Ready(Ok(())) => {
+                        let (t, buf) = this.batch.pop_front().expect("front exists");
+                        this.sent_segments += segments(&t);
+                        this.sent.push(buf);
+                    }
+                }
+            }
+        }
     }
 }
 
