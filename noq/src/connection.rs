@@ -1,5 +1,6 @@
 use std::{
     any::Any,
+    collections::VecDeque,
     fmt,
     future::Future,
     io,
@@ -70,7 +71,7 @@ impl Connecting {
             shared: Shared::default(),
         })));
 
-        let driver = ConnectionDriver(conn.clone());
+        let driver = ConnectionDriver::new(conn.clone());
         runtime.spawn(Box::pin(
             async {
                 if let Err(e) = driver.await {
@@ -253,42 +254,128 @@ impl Future for ZeroRttAccepted {
 /// connection-related futures, this waits for the draining period to complete to ensure that
 /// packets still in flight from the peer are handled gracefully.
 #[must_use = "connection drivers must be spawned for their connections to function"]
-#[derive(Debug)]
-struct ConnectionDriver(ConnectionRef);
+struct ConnectionDriver {
+    conn: ConnectionRef,
+    /// The UDP sender, owned by the driver so it can be used without holding
+    /// the connection state lock. [`State::sender`] hands over a new sender
+    /// after a rebind.
+    sender: Option<Pin<Box<dyn UdpSender>>>,
+    /// Encrypted transmits built under the state lock and not yet accepted by
+    /// the socket, in send order.
+    queue: VecDeque<(proto::Transmit, Vec<u8>)>,
+    /// Reusable transmit buffers.
+    free: Vec<Vec<u8>>,
+}
+
+impl std::fmt::Debug for ConnectionDriver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionDriver")
+            .field("queued", &self.queue.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ConnectionDriver {
+    fn new(conn: ConnectionRef) -> Self {
+        Self {
+            conn,
+            sender: None,
+            queue: VecDeque::new(),
+            free: Vec::new(),
+        }
+    }
+
+    /// Hands queued transmits to the socket without the state lock held, so
+    /// the application can queue data and read datagrams meanwhile.
+    ///
+    /// Returns `Pending` when the socket is not writable; the remaining
+    /// transmits stay queued in order.
+    fn flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let Some(sender) = self.sender.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
+        while let Some((t, buf)) = self.queue.front() {
+            match sender
+                .as_mut()
+                .poll_send(&udp_transmit(t, &buf[..t.size]), cx)
+            {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {
+                    let (_, buf) = self.queue.pop_front().expect("front exists");
+                    self.free.push(buf);
+                }
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+}
 
 impl Future for ConnectionDriver {
     type Output = Result<(), io::Error>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let conn = &mut *self.0.lock_without_waking("poll");
+        let this = self.get_mut();
 
-        let span = debug_span!("drive", id = conn.handle.0);
-        let _guard = span.enter();
+        // Phase 1, under the state lock: process events, build (encrypt) the
+        // next batch of transmits, and run timers.
+        let keep_going = {
+            let conn = &mut *this.conn.lock_without_waking("poll");
 
-        if let Err(e) = conn.process_conn_events(&self.0.shared, cx) {
-            conn.terminate(e, &self.0.shared);
-            return Poll::Ready(Ok(()));
-        }
-        let mut keep_going = conn.drive_transmit(cx)?;
-        // If a timer expires, there might be more to transmit. When we transmit something, we
-        // might need to reset a timer. Hence, we must loop until neither happens.
-        keep_going |= conn.drive_timer(cx);
-        conn.forward_endpoint_events();
-        conn.forward_app_events(&self.0.shared);
+            let span = debug_span!("drive", id = conn.handle.0);
+            let _guard = span.enter();
 
-        if !conn.inner.is_drained() {
-            if keep_going {
-                // If the connection hasn't processed all tasks, schedule it again
-                cx.waker().wake_by_ref();
-            } else {
-                conn.driver = Some(cx.waker().clone());
+            if let Err(e) = conn.process_conn_events(&this.conn.shared, cx) {
+                conn.terminate(e, &this.conn.shared);
+                return Poll::Ready(Ok(()));
             }
-            return Poll::Pending;
+            if let Some(sender) = conn.sender.take() {
+                this.sender = Some(sender);
+            }
+            let max_segments = this
+                .sender
+                .as_ref()
+                .map_or(NonZeroUsize::MIN, |s| s.max_transmit_segments());
+
+            // Only build new transmits once the previous batch is out, so
+            // packets leave in the order they were numbered.
+            let mut keep_going = if this.queue.is_empty() {
+                conn.build_transmits(max_segments, &mut this.queue, &mut this.free)
+            } else {
+                false
+            };
+            // If a timer expires, there might be more to transmit. When we
+            // transmit something, we might need to reset a timer. Hence, we
+            // must loop until neither happens.
+            keep_going |= conn.drive_timer(cx);
+            conn.forward_endpoint_events();
+            conn.forward_app_events(&this.conn.shared);
+
+            if conn.inner.is_drained() {
+                if conn.error.is_none() {
+                    unreachable!("drained connections always have an error");
+                }
+                return Poll::Ready(Ok(()));
+            }
+            // Register before releasing the lock so application activity
+            // during the unlocked send phase wakes this task.
+            conn.driver = Some(cx.waker().clone());
+            keep_going
+        };
+
+        // Phase 2, without the lock: hand the batch to the socket.
+        match this.flush(cx) {
+            Poll::Ready(Ok(())) => {
+                if keep_going {
+                    // More to do; let other tasks run first.
+                    cx.waker().wake_by_ref();
+                }
+            }
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            // The sender registered a wakeup for when the socket is writable.
+            Poll::Pending => {}
         }
-        if conn.error.is_none() {
-            unreachable!("drained connections always have an error");
-        }
-        Poll::Ready(Ok(()))
+        Poll::Pending
     }
 }
 
@@ -1583,11 +1670,10 @@ pub(crate) struct State {
     /// from both maps.
     pub(crate) final_path_stats: FxHashMap<PathId, PathStats>,
     pub(crate) path_events: tokio::sync::broadcast::Sender<PathEvent>,
-    sender: Pin<Box<dyn UdpSender>>,
+    /// A UDP sender not yet picked up by the [`ConnectionDriver`] (initial or
+    /// after a rebind).
+    sender: Option<Pin<Box<dyn UdpSender>>>,
     pub(crate) runtime: Arc<dyn Runtime>,
-    send_buffer: Vec<u8>,
-    /// We buffer a transmit when the underlying I/O would block
-    buffered_transmit: Option<proto::Transmit>,
     /// Our last external address reported by the peer. When multipath is enabled, this will be the
     /// last report across all paths.
     pub(crate) observed_external_addr: watch::Sender<Option<SocketAddr>>,
@@ -1624,10 +1710,8 @@ impl State {
             stopped: FxHashMap::default(),
             open_path: FxHashMap::default(),
             error: None,
-            sender,
+            sender: Some(sender),
             runtime,
-            send_buffer: Vec::new(),
-            buffered_transmit: None,
             path_events: tokio::sync::broadcast::channel(32).0,
             observed_external_addr: watch::Sender::new(None),
             nat_traversal_updates: tokio::sync::broadcast::channel(32).0,
@@ -1637,61 +1721,37 @@ impl State {
         }
     }
 
-    fn drive_transmit(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
+    /// Builds up to the transmit limit of encrypted transmits into `queue`.
+    ///
+    /// Returns `true` if the limit was reached and more may be ready.
+    fn build_transmits(
+        &mut self,
+        max_segments: NonZeroUsize,
+        queue: &mut VecDeque<(proto::Transmit, Vec<u8>)>,
+        free: &mut Vec<Vec<u8>>,
+    ) -> bool {
         let now = self.runtime.now();
+        let max_datagrams = max_segments.min(MAX_TRANSMIT_SEGMENTS);
         let mut transmits = 0;
-
-        let max_datagrams = self
-            .sender
-            .max_transmit_segments()
-            .min(MAX_TRANSMIT_SEGMENTS);
-
         loop {
-            // Retry the last transmit, or get a new one.
-            let t = match self.buffered_transmit.take() {
-                Some(t) => t,
-                None => {
-                    self.send_buffer.clear();
-                    match self
-                        .inner
-                        .poll_transmit(now, max_datagrams, &mut self.send_buffer)
-                    {
-                        Some(t) => {
-                            transmits += match t.segment_size {
-                                None => 1,
-                                Some(s) => t.size.div_ceil(s), // round up
-                            };
-                            t
-                        }
-                        None => break,
-                    }
-                }
+            let mut buf = free.pop().unwrap_or_default();
+            let Some(t) = self.inner.poll_transmit(now, max_datagrams, &mut buf) else {
+                free.push(buf);
+                return false;
             };
-
-            let len = t.size;
-            match self
-                .sender
-                .as_mut()
-                .poll_send(&udp_transmit(&t, &self.send_buffer[..len]), cx)
-            {
-                Poll::Pending => {
-                    self.buffered_transmit = Some(t);
-                    return Ok(false);
-                }
-                Poll::Ready(Err(e)) => return Err(e),
-                Poll::Ready(Ok(())) => {}
-            }
-
+            transmits += match t.segment_size {
+                None => 1,
+                Some(s) => t.size.div_ceil(s), // round up
+            };
+            queue.push_back((t, buf));
             if transmits >= MAX_TRANSMIT_DATAGRAMS {
                 // TODO: What isn't ideal here yet is that if we don't poll all
                 // datagrams that could be sent we don't go into the `app_limited`
                 // state and CWND continues to grow until we get here the next time.
                 // See https://github.com/quinn-rs/quinn/issues/1126
-                return Ok(true);
+                return true;
             }
         }
-
-        Ok(false)
     }
 
     fn forward_endpoint_events(&mut self) {
@@ -1710,7 +1770,7 @@ impl State {
         loop {
             match self.conn_events.poll_recv(cx) {
                 Poll::Ready(Some(ConnectionEvent::Rebind(sender))) => {
-                    self.sender = sender;
+                    self.sender = Some(sender);
                     self.inner.handle_network_change(None, self.runtime.now());
                 }
                 Poll::Ready(Some(ConnectionEvent::LocalAddressChanged(hint))) => {
@@ -2043,7 +2103,7 @@ pub enum SendDatagramError {
     ConnectionLost(#[from] ConnectionError),
 }
 
-/// The maximum amount of datagrams which will be produced in a single `drive_transmit` call
+/// The maximum amount of datagrams which will be produced in a single `build_transmits` call
 ///
 /// This limits the amount of CPU resources consumed by datagram generation,
 /// and allows other tasks (like receiving ACKs) to run in between.
