@@ -2713,6 +2713,51 @@ fn datagram_batch_send_no_drop_stops_when_full() {
     assert_matches!(pair.server_datagrams(server_ch).recv(), None);
 }
 
+/// `send_buffer_space` must account for the per-datagram overhead of every
+/// queued datagram: a datagram of exactly that size must not displace older
+/// ones, as documented.
+#[test]
+fn datagram_send_buffer_space_is_exact_with_queued_datagrams() {
+    let _guard = subscribe();
+
+    const WINDOW: usize = 1000;
+    let client_cfg = ClientConfig {
+        transport: Arc::new(TransportConfig {
+            datagram_send_buffer_size: WINDOW,
+            ..TransportConfig::default()
+        }),
+        ..client_config()
+    };
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect_with(client_cfg);
+    assert_matches!(pair.server_conn_mut(server_ch).poll(), None);
+
+    let queued: Vec<Bytes> = (0..8u8).map(|i| Bytes::from(vec![i; 10])).collect();
+    assert_eq!(
+        pair.client_datagrams(client_ch)
+            .send_many(&queued, false)
+            .unwrap(),
+        queued.len()
+    );
+    let space = pair.client_datagrams(client_ch).send_buffer_space();
+    assert!(space > 0);
+    let last = Bytes::from(vec![0xFF; space]);
+    pair.client_datagrams(client_ch)
+        .send(last.clone(), true)
+        .unwrap();
+
+    pair.drive();
+    assert_matches!(
+        pair.server_conn_mut(server_ch).poll(),
+        Some(Event::DatagramReceived)
+    );
+    let mut out = vec![Bytes::new(); queued.len() + 2];
+    let got = pair.server_datagrams(server_ch).recv_many(&mut out);
+    assert_eq!(got, queued.len() + 1, "no queued datagram may be dropped");
+    assert_eq!(out[..queued.len()], queued[..]);
+    assert_eq!(out[queued.len()], last);
+}
+
 /// `send_many` with `drop = true` applies drop-oldest backpressure like repeated
 /// `send(data, true)` calls, so the newest datagrams survive.
 #[test]
